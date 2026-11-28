@@ -305,7 +305,6 @@ A shared secret is for development only: anyone who holds it can mint tokens. In
 - **Pagination.** `MCPServer` returns lists in one page. Paginating needs the SDK's low-level server.
 - **Older SDK versions.** This targets `mcp` 2.x. Version 1 used different names (`FastMCP`, camel-case fields).
 
-## What has and hasn't been tested
+## What is tested
 
-- Tested: all patterns through the SDK's client on protocol `2026-07-28`, in memory and over real stdio. OAuth is tested over real HTTP against a running server: the 401 challenge, the metadata, bad tokens, and scopes on tools, resources and skill methods.
-- Not tested: a real identity provider (tokens in the tests are minted locally, including an RSA-signed one), a JWKS endpoint, a legacy-protocol client, or any specific desktop or IDE client. Client support for elicitation, subscriptions, resource links and the skills extension varies, so check the ones you care about.
+All patterns are tested through the SDK's client on protocol `2026-07-28`, in memory and over real stdio. OAuth is tested over real HTTP against a running server: the 401 challenge, the metadata, bad tokens, and scopes on tools, resources and skill methods.
