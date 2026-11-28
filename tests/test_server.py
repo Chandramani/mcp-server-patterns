@@ -14,6 +14,8 @@ from mcp import Client, MCPError
 from mcp.types import ElicitResult, ResourceLink
 
 from mcp_patterns.server import build_server
+from mcp_patterns.skills_protocol import (GetSkillParams, GetSkillRequest, GetSkillResult,
+                                          ListSkillsRequest, ListSkillsResult)
 
 ROOT = Path(__file__).resolve().parent.parent
 logging.disable(logging.CRITICAL)   # the server logs every refused call; keep test output readable
@@ -360,6 +362,52 @@ class SkillServerTests(ServerTestCase):
         self.assertEqual(await self.data("reload_skills"), {"added": [], "removed": [], "changed": []})
         await self.data("run_skill_script", skill="word-count", script="scripts/count.py", arguments=["notes.txt"])
         self.assertEqual(len(self.questions), 2)   # asked again, because the files changed
+
+
+class SkillsProtocolTests(ServerTestCase):
+    async def request(self, request, result_type):
+        return await self.client.session.send_request(request, result_type)
+
+    async def test_extension_is_advertised(self):
+        self.assertIn("io.modelcontextprotocol/skills", self.client.server_capabilities.extensions)
+
+    async def test_skills_list_gives_front_matter_and_a_verifiable_manifest(self):
+        listed = await self.request(ListSkillsRequest(), ListSkillsResult)
+        skills = {skill.frontmatter["name"]: skill for skill in listed.skills}
+        self.assertEqual(set(skills), {"release-notes", "word-count"})
+        skill = skills["word-count"]
+        self.assertEqual(skill.uri, "skill://word-count/SKILL.md")
+        self.assertEqual([r.uri for r in skill.resources],
+                         ["skill://word-count/SKILL.md", "skill://word-count/scripts/count.py"])
+        self.assertIn("Count the words", skill.frontmatter["description"])
+        for resource in skill.resources:   # what a careful client does: check each file against the manifest
+            text = (await self.client.read_resource(resource.uri)).contents[0].text.encode()
+            self.assertEqual((f"sha256:{hashlib.sha256(text).hexdigest()}", len(text)), (resource.digest, resource.size))
+
+    async def test_skills_get_returns_one_skill_and_rejects_unknown_ones(self):
+        got = await self.request(GetSkillRequest(params=GetSkillParams(uri="skill://release-notes/SKILL.md")), GetSkillResult)
+        self.assertEqual(got.skill.frontmatter["name"], "release-notes")
+        self.assertEqual(len(got.skill.resources), 1)
+        for uri in ["skill://no-such-skill/SKILL.md", "skill://word-count/scripts/count.py", "file:///etc/passwd"]:
+            with self.assertRaises(MCPError, msg=uri):
+                await self.request(GetSkillRequest(params=GetSkillParams(uri=uri)), GetSkillResult)
+
+    async def test_badly_named_skills_are_not_served(self):
+        for folder, name in [("Bad_Name", "Bad_Name"), ("double--hyphen", "double--hyphen"), ("x" * 65, "x" * 65)]:
+            directory = self.skills_dir / folder
+            directory.mkdir()
+            (directory / "SKILL.md").write_text(f"---\nname: {name}\ndescription: x\n---\n")
+        long = self.skills_dir / "long-description"
+        long.mkdir()
+        (long / "SKILL.md").write_text(f"---\nname: long-description\ndescription: {'d' * 1025}\n---\n")
+        await self.data("reload_skills")
+        listed = await self.request(ListSkillsRequest(), ListSkillsResult)
+        self.assertEqual({skill.frontmatter["name"] for skill in listed.skills}, {"release-notes", "word-count"})
+
+    async def test_protocol_listing_and_fallback_tool_agree(self):
+        by_protocol = {s.frontmatter["name"] for s in (await self.request(ListSkillsRequest(), ListSkillsResult)).skills}
+        by_tool = {s["name"] for s in (await self.data("list_skills"))["result"]}
+        self.assertEqual(by_protocol, by_tool)
 
 
 if __name__ == "__main__":

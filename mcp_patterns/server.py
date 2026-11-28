@@ -11,6 +11,8 @@ shows, each marked with a "Pattern:" comment where it happens:
 - Upload and download, whole and in parts, with a link in place of bytes.
 - Long work two ways: inline with progress, and as a background job.
 - Skills served as resources, and their scripts run behind an approval.
+- Skills discovered through the Skills-over-MCP protocol methods.
+- OAuth on the HTTP transport, with a permission (scope) for every tool.
 
 Tools that start or cancel background work are `async def`. The SDK runs a plain
 `def` tool in a worker thread, where it can't touch the event loop.
@@ -33,14 +35,17 @@ import anyio.to_thread
 from pydantic import BaseModel, Field
 
 from mcp.server import MCPServer
+from mcp.server.extension import Extension
 from mcp.server.mcpserver import AcceptedElicitation, Context, Elicit, ElicitationResult, Resolve
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.subscriptions import InMemorySubscriptionBus, ResourceUpdated
-from mcp.types import ResourceLink, ToolAnnotations
+from mcp.types import CallToolResult, ResourceLink, TextContent, ToolAnnotations
 
+from .auth import TOOL_SCOPES, AuthConfig, JWTVerifier, Permissions
 from .files import FileError, FileStore
 from .jobs import Job, JobError, JobManager
 from .skills import SkillError, SkillLibrary
+from .skills_protocol import SkillsExtension
 
 logger = logging.getLogger("mcp_patterns")   # Pattern: log with Python logging, to stderr. Never print() on stdio.
 
@@ -158,8 +163,32 @@ def confirmed(answer: object) -> bool:
     return isinstance(answer, Confirmation) and answer.confirm
 
 
-def build_server(workspace: str | Path, skills: str | Path, name: str = "workspace") -> MCPServer:
+class ToolPermissions(Extension):
+    """Pattern: one place decides who may call what. Every `tools/call` passes through here before
+    the tool runs. The scope for each tool comes from one table, and a tool missing from the table
+    is refused, so adding a tool can't accidentally open it to everyone."""
+
+    identifier = "io.github.chandramani/tool-permissions"
+
+    def __init__(self, permissions: Permissions):
+        self.permissions = permissions
+
+    def settings(self) -> dict:
+        return {"scopes": TOOL_SCOPES}   # advertised, so a client can see what each tool needs
+
+    async def intercept_tool_call(self, params, ctx, call_next):
+        reason = self.permissions.missing(TOOL_SCOPES.get(params.name))
+        if reason:
+            logger.warning("Refused %s for %s: %s", params.name, self.permissions.subject(), reason)
+            return CallToolResult(is_error=True, content=[TextContent(type="text", text=reason)])
+        return await call_next(ctx)
+
+
+def build_server(workspace: str | Path, skills: str | Path, name: str = "workspace",
+                 auth: AuthConfig | None = None) -> MCPServer:
+    """Build the server. Pass `auth` to require OAuth access tokens on the HTTP transport."""
     bus = InMemorySubscriptionBus()
+    permissions = Permissions(enabled=auth is not None)
 
     async def job_changed(job: Job) -> None:
         # Pattern: resource-updated events from outside a request. The job runs in the background,
@@ -181,7 +210,18 @@ def build_server(workspace: str | Path, skills: str | Path, name: str = "workspa
                 task_group.cancel_scope.cancel()
                 state.jobs.task_group = None
 
-    mcp = MCPServer(name, instructions=INSTRUCTIONS, lifespan=lifespan, subscriptions=bus)
+    # Pattern: skills over MCP. Clients that support the extension discover skills with
+    # skills/list and skills/get; the list_skills tool below is the fallback for those that don't.
+    extensions = [SkillsExtension(state.skills, check=lambda: permissions.require("skills:read"))]
+    oauth = {}
+    if auth:
+        # Pattern: OAuth. The SDK answers unauthenticated requests with 401 and serves the metadata
+        # that tells a client where to sign in; the verifier checks every token; the extension
+        # above checks the scope for every tool call.
+        extensions.append(ToolPermissions(permissions))
+        oauth = {"token_verifier": JWTVerifier(auth), "auth": auth.settings()}
+    mcp = MCPServer(name, instructions=INSTRUCTIONS, lifespan=lifespan, subscriptions=bus,
+                    extensions=extensions, **oauth)
     mcp.state = state   # for tests and for code that embeds the server
 
     # ------------------------------------------------------------------ files
@@ -256,6 +296,7 @@ def build_server(workspace: str | Path, skills: str | Path, name: str = "workspa
     @mcp.resource("workspace://files/{name}", mime_type="application/octet-stream",
                   description="The bytes of a file in the workspace.")
     def file_bytes(name: str) -> bytes:
+        permissions.require("files:read")   # resources are not tool calls, so they check for themselves
         return state.files.read(name)
 
     @mcp.tool(title="Download one part", annotations=READ_ONLY)
@@ -422,6 +463,7 @@ def build_server(workspace: str | Path, skills: str | Path, name: str = "workspa
     @mcp.resource("jobs://{job_id}", mime_type="application/json",
                   description="A background job's status. Subscribe to be told when it changes.")
     def job_resource(job_id: str) -> dict:
+        permissions.require("files:read")
         return state.jobs.get(job_id).public()
 
     # ----------------------------------------------------------------- skills
@@ -439,6 +481,7 @@ def build_server(workspace: str | Path, skills: str | Path, name: str = "workspa
 
     @mcp.resource("skill://{name}/{+path}", description="A file from a skill, such as SKILL.md.")
     def skill_file(name: str, path: str) -> str:
+        permissions.require("skills:read")
         return state.skills.read_file(name, path).decode("utf-8", errors="replace")
 
     @mcp.tool(title="Reload skills", annotations=CONFIG)

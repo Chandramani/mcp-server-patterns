@@ -20,6 +20,7 @@ approved script can still read and write whatever the server's user can.
 from __future__ import annotations
 
 import hashlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -30,6 +31,10 @@ from mcp.shared.path_security import PathEscapeError, safe_join
 
 MAX_SKILL_FILE_BYTES = 512 * 1024
 MAX_OUTPUT_CHARS = 20_000
+# Naming rules from the Skills-over-MCP convention (SEP-2640): the name is 1 to 64 lowercase
+# letters, digits and single hyphens, and matches the folder; the description is 1 to 1,024 characters.
+SKILL_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+MAX_DESCRIPTION_CHARS = 1024
 
 
 class SkillError(ValueError):
@@ -44,6 +49,7 @@ class Skill:
     files: tuple[tuple[str, int, str], ...]   # (relative path, size, sha256)
     allowed_scripts: tuple[str, ...]
     digest: str                               # over every file; changes when anything in the skill changes
+    frontmatter: tuple[tuple[str, str], ...] = ()   # the SKILL.md front matter, as written
 
     @property
     def uri(self) -> str:
@@ -77,8 +83,10 @@ def load_skill(directory: Path) -> Skill | None:
         return None
     fields = parse_front_matter(manifest.read_text(encoding="utf-8", errors="replace"))
     name, description = fields.get("name", ""), fields.get("description", "")
-    if name != directory.name or not description:
-        return None   # the folder name is the id; a mismatch is a packaging mistake
+    if name != directory.name or not SKILL_NAME.fullmatch(name) or len(name) > 64:
+        return None   # the folder name is the id; a mismatch or a bad name is a packaging mistake
+    if not 1 <= len(description) <= MAX_DESCRIPTION_CHARS:
+        return None
     files, overall = [], hashlib.sha256()
     for path in sorted(p for p in directory.rglob("*") if p.is_file() and "__pycache__" not in p.parts):
         if path.is_symlink() or path.stat().st_size > MAX_SKILL_FILE_BYTES:
@@ -90,7 +98,7 @@ def load_skill(directory: Path) -> Skill | None:
     listed = {path for path, _, _ in files}
     scripts = tuple(s for s in (part.strip() for part in fields.get("allowed-scripts", "").split(","))
                     if s in listed and s.startswith("scripts/") and s.endswith(".py"))
-    return Skill(name, description, directory, tuple(files), scripts, overall.hexdigest())
+    return Skill(name, description, directory, tuple(files), scripts, overall.hexdigest(), tuple(fields.items()))
 
 
 class SkillLibrary:

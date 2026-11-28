@@ -1,6 +1,6 @@
 # mcp-server-patterns
 
-A reference MCP server that shows, in working code, the practices that make a server safe and pleasant for an AI client to use: tool hints, confirmation by elicitation, telling clients when tools change, file upload and download, long-running work, and skills with scripts.
+A reference MCP server that shows, in working code, the practices that make a server safe and pleasant for an AI client to use: tool hints, confirmation by elicitation, telling clients when tools change, file upload and download, long-running work, skills over MCP with scripts, and OAuth with a permission for every tool.
 
 It is one small server (a file workspace with background jobs and skills) so every pattern has something real to act on. Each pattern is marked in `mcp_patterns/server.py` with a `# Pattern:` comment.
 
@@ -14,7 +14,7 @@ Python 3.10 or later.
 pip install -r requirements.txt
 python -m mcp_patterns                       # stdio, for a local client
 python -m mcp_patterns --http --port 8000    # streamable HTTP on localhost
-python -m unittest discover -s tests         # 43 tests
+python -m unittest discover -s tests         # 64 tests
 ```
 
 To use it from a client that launches servers over stdio, point it at `python -m mcp_patterns --workspace /path/to/files --skills /path/to/skills`.
@@ -31,8 +31,9 @@ To use it from a client that launches servers over stdio, point it at `python -m
 | [Uploading files](#6-uploading-files) | `upload_file`, `begin_upload`, `upload_part`, `finish_upload` |
 | [Downloading files](#7-downloading-files) | `get_download_link`, `workspace://files/{name}`, `download_part` |
 | [Long-running work](#8-long-running-work) | `verify_files`, `start_export_job`, `get_job`, `cancel_job`, `jobs://{id}` |
-| [Skills and running their scripts](#9-skills-and-running-their-scripts) | `list_skills`, `skill://{name}/{path}`, `run_skill_script`, `reload_skills` |
-| [Server basics](#10-server-basics) | instructions, lifespan, logging, transport security |
+| [Skills over MCP, and running their scripts](#9-skills-over-mcp-and-running-their-scripts) | `skills/list`, `skills/get`, `skill://{name}/{path}`, `list_skills`, `run_skill_script`, `reload_skills` |
+| [OAuth and permissions](#10-oauth-and-permissions) | the HTTP transport, every tool and resource |
+| [Server basics](#11-server-basics) | instructions, lifespan, logging, transport security |
 
 ### 1. Tool hints
 
@@ -188,13 +189,27 @@ async with client.listen(resource_subscriptions=[job["uri"]]) as subscription:
 
 **About MCP tasks.** The specification's built-in task support was removed and is returning as an extension, which the Python SDK does not implement yet. The job pattern here is what to use until it does. Jobs are held in memory, so they are lost on restart and don't work across several server processes. Use a shared store and queue for that.
 
-### 9. Skills and running their scripts
+### 9. Skills over MCP, and running their scripts
 
 A skill is a folder with a `SKILL.md` whose front matter gives a name and description, plus optional scripts. Two samples are in `skills/`.
 
-- **Listing is cheap.** `list_skills` returns names, descriptions and a file manifest with checksums, not the instructions.
-- **Instructions load on demand.** Each file is a resource at `skill://<name>/<path>`. The model reads `SKILL.md` only when it decides to use the skill, so unused skills cost nothing.
+**Discovery uses the Skills-over-MCP extension** (`io.modelcontextprotocol/skills`, SEP-2640). The server advertises it and serves its two protocol methods:
+
+| Method | Returns |
+|---|---|
+| `skills/list` | Every skill: the URI of its `SKILL.md`, its front matter, and a manifest of its files with a `sha256:` digest and size for each |
+| `skills/get` | One skill, by the URI of its `SKILL.md` |
+
+The files are ordinary resources at `skill://<name>/<path>`, read with `resources/read`.
+
+- **Listing is cheap.** The listing carries names, descriptions and the manifest, not the instructions.
+- **Instructions load on demand.** The model reads `SKILL.md` only when it decides to use the skill, so unused skills cost nothing.
+- **The manifest is verifiable.** A client checks each file it reads against the digest and size in the listing. A test does exactly that.
+- **Names follow the convention.** 1 to 64 lowercase letters, digits and single hyphens, matching the folder, with a description of at most 1,024 characters. Skills that break the rules aren't served.
+- **A fallback tool.** `list_skills` returns the same catalog as a tool, for clients that don't support the extension.
 - **New and changed skills are announced.** `reload_skills` rescans the folder and publishes a resources-changed event if anything changed.
+
+**Which SDK version has this.** The TypeScript SDK ships the extension in `@modelcontextprotocol/server` 2.4.0. The Python SDK has it on its main branch (`mcp.server.skills`) but not in a release as of `mcp` 2.3.0, the latest on PyPI. So this server implements the extension itself in `mcp_patterns/skills_protocol.py`, on the SDK's public extension API, with the same identifier, method names and field names. When the Python SDK releases its own, that file can be replaced by it.
 
 Running a skill's script is the riskiest thing this server does, so `run_skill_script` is fenced in:
 
@@ -207,12 +222,55 @@ Running a skill's script is the riskiest thing this server does, so `run_skill_s
 | Isolation | Isolated interpreter (`-I`), minimal environment, temporary working directory |
 | Limits | A time limit and an output limit |
 | Off the event loop | The script runs in a worker thread, so the server stays responsive |
+| Its own permission | With OAuth on, running scripts needs the `skills:run` scope, separate from reading skills |
 
 **These limits reduce damage. They are not a sandbox.** An approved script can read and write whatever the server's user can. To run skills you don't trust, run the server in a container or virtual machine with only the workspace mounted.
 
-The SDK's documentation describes a Skills extension (`skills/list`, `skills/get`) that is not in the released version used here. This server follows the same convention, `SKILL.md` files served as `skill://` resources, with plain tools and resources.
+### 10. OAuth and permissions
 
-### 10. Server basics
+Over HTTP the server can require an OAuth access token on every request. It acts as a **resource server**: it doesn't log anyone in. Your identity provider does that and issues the tokens. This server verifies them and enforces permissions.
+
+```
+python -m mcp_patterns --http --public-url https://mcp.example.com/mcp \
+    --auth-issuer https://login.example.com --auth-jwks-url https://login.example.com/.well-known/jwks.json
+```
+
+What happens on a request:
+
+1. **No token:** the server answers `401` with a `WWW-Authenticate` header pointing at its protected-resource metadata (RFC 9728), which names the authorization server. A client follows that to sign the user in.
+2. **A token:** `JWTVerifier` checks the signature, issuer, expiry and audience. Anything it doesn't accept gets `401`, with no reason given to the caller.
+3. **A valid token:** the tool call passes through one permission check before the tool runs.
+
+| Scope | Allows |
+|---|---|
+| `files:read` | List, download and verify files; check jobs. Needed to connect at all. |
+| `files:write` | Upload and delete files |
+| `jobs:run` | Start and cancel background jobs |
+| `skills:read` | List skills and read their files |
+| `skills:run` | Run a skill's scripts |
+| `admin` | Change the server: admin tools, upload limit, reload skills, purge |
+
+What this gets right:
+
+- **Tokens are bound to this server.** A token must name this server's URL as its audience, so a token issued for another service can't be replayed here.
+- **The server picks the algorithm, not the token.** That closes the "none" algorithm and the trick of signing with a public key as if it were a shared secret. Both are tested.
+- **One table, deny by default.** `TOOL_SCOPES` maps every tool to a scope, and one interceptor enforces it. A tool missing from the table is refused, so a new tool is locked until someone decides who may use it.
+- **Resources and skill methods are checked too,** not only tool calls.
+- **Least privilege.** Reading skills and running their scripts are separate scopes, and so are reading and writing files.
+- **Secrets stay out of the command line.** The development secret is read from an environment variable.
+- **stdio needs none of this.** The client launches the server as the same user, and the flags refuse to combine.
+
+For local development there is a shared-secret mode and a command to mint a test token:
+
+```
+export MCP_AUTH_SECRET="$(python -c 'import secrets; print(secrets.token_urlsafe(48))')"
+python -m mcp_patterns --http --public-url http://127.0.0.1:8000/mcp --auth-issuer http://127.0.0.1:9000 --auth-secret-env MCP_AUTH_SECRET
+python -m mcp_patterns.auth --issuer http://127.0.0.1:9000 --resource-url http://127.0.0.1:8000/mcp --scopes files:read files:write
+```
+
+A shared secret is for development only: anyone who holds it can mint tokens. In production use your identity provider's keys (`--auth-jwks-url` or `--auth-public-key-file`).
+
+### 11. Server basics
 
 - **Instructions.** The server tells the client how its tools fit together (`MCPServer(instructions=...)`).
 - **Lifespan.** Startup and shutdown live in one place, and background work can't outlive the server.
@@ -229,13 +287,18 @@ The SDK's documentation describes a Skills extension (`skills/list`, `skills/get
 | `mcp_patterns/files.py` | The file store: safe names, limits, uploads in parts |
 | `mcp_patterns/jobs.py` | Background jobs: start, status, cancel |
 | `mcp_patterns/skills.py` | Skill discovery, manifests, approvals and the script runner |
+| `mcp_patterns/skills_protocol.py` | The Skills-over-MCP extension: `skills/list` and `skills/get` |
+| `mcp_patterns/auth.py` | OAuth token verification, the scope table and a development token command |
 | `mcp_patterns/__main__.py` | stdio and HTTP entry point |
 | `skills/` | Two sample skills, one with a script |
-| `tests/` | Unit tests for the stores, and end-to-end tests through a client |
+| `tests/` | Unit tests for the stores, end-to-end tests through a client, and OAuth tests over real HTTP |
 
 ## Not included
 
-- **Authentication.** The server has none. The SDK supports acting as an OAuth resource server (`token_verifier=` and `auth=`). Add it before exposing this over a network, and scope the workspace per user.
+- **An authorization server.** This server verifies tokens; it doesn't issue them or sign anyone in. You need an identity provider that supports OAuth 2.1, and the development token command is not a substitute for one.
+- **Per-user workspaces.** Every signed-in user shares one workspace, limited only by scopes. Scope the workspace by the token's subject before putting several users on it.
+- **Token revocation.** A token is trusted until it expires. Keep lifetimes short, or add a revocation check.
+- **Advertised scopes.** The metadata lists only the scope needed to connect. The full table is advertised as an extension setting instead.
 - **Multi-process state.** Jobs, pending uploads, skill approvals and the subscription bus are in memory.
 - **A real sandbox** for scripts. See above.
 - **Sampling, prompts and completions.** Left out to keep the server focused.
@@ -244,5 +307,5 @@ The SDK's documentation describes a Skills extension (`skills/list`, `skills/get
 
 ## What has and hasn't been tested
 
-- Tested: all patterns through the SDK's in-memory client on protocol `2026-07-28`, and a startup and tool call over real stdio.
-- Not tested: a live HTTP deployment, a legacy-protocol client, or any specific desktop or IDE client. Client support for elicitation, subscriptions and resource links varies, so check the ones you care about.
+- Tested: all patterns through the SDK's client on protocol `2026-07-28`, in memory and over real stdio. OAuth is tested over real HTTP against a running server: the 401 challenge, the metadata, bad tokens, and scopes on tools, resources and skill methods.
+- Not tested: a real identity provider (tokens in the tests are minted locally, including an RSA-signed one), a JWKS endpoint, a legacy-protocol client, or any specific desktop or IDE client. Client support for elicitation, subscriptions, resource links and the skills extension varies, so check the ones you care about.
